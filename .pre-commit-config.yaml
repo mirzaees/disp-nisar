@@ -1,5 +1,5 @@
 ci:
-  autofix_prs: false
+  autofix_prs: true
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -21,22 +21,30 @@ repos:
 
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.10
+    rev: v0.17.6
     hooks:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix, --show-fixes]
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: "v1.20.1"
+    rev: "v2.4.1"
     hooks:
       - id: mypy
         additional_dependencies:
         - types-setuptools
         - types-requests
         - "pydantic>=2.4"
+        - types-markdown
 
   - repo: https://github.com/psf/black-pre-commit-mirror
-    rev: "26.3.1"
+    rev: "26.12.0"
     hooks:
       - id: black
-        args: [--preview, --enable-unstable-feature, string_processing]
+        args:
+          [
+            --preview,
+            --enable-unstable-feature,
+            string_processing,
+            --target-version,
+            py311,
+          ]

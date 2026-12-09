@@ -5,8 +5,12 @@ from __future__ import annotations
 import datetime
 import gc
 import logging
+import os
 import subprocess
+import tempfile
+import zlib
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from multiprocessing import get_context
 from pathlib import Path
@@ -19,6 +23,7 @@ import pyproj
 from dolphin import __version__ as dolphin_version
 from dolphin import filtering, io
 from dolphin._types import Filename
+from dolphin.constants import SPEED_OF_LIGHT
 from dolphin.io import round_mantissa
 from dolphin.utils import DummyProcessPoolExecutor, format_dates
 from dolphin.workflows import DisplacementWorkflow, YamlModel
@@ -32,9 +37,18 @@ from opera_utils import (
 
 from . import __version__ as disp_nisar_version
 from ._baselines import _interpolate_data, compute_baselines
-from ._common import DATETIME_FORMAT, NISAR_DATASET_NAME, NISAR_IDENTIFICATION_GROUP
+from ._common import (
+    AMPLITUDE_DISPERSION_DSET,
+    DATETIME_FORMAT,
+    GSLC_EXCEPTION_MASK_DSET,
+    GSLC_MASK_DSET,
+    NISAR_DATASET_NAME,
+    NISAR_IDENTIFICATION_GROUP,
+)
+from ._masking import combine_gslc_masks, mask_on_grid, read_gslc_exception_mask
 from ._reference import ReferencePoint
-from ._utils import extract_footprint
+from ._streaming import open_h5_file
+from ._utils import extract_footprint, fast_round_mantissa
 from .browse_image import make_browse_image_from_arr
 from .pge_runconfig import AlgorithmParameters, RunConfig
 from .product_info import DISPLACEMENT_PRODUCTS, ProductInfo
@@ -74,6 +88,18 @@ HDF5_OPTS["chunks"] = tuple(CHUNK_SHAPE)  # type: ignore
 GRID_MAPPING_DSET = "spatial_ref"
 
 COMPRESSED_SLC_TEMPLATE = "compressed_{date_str}.h5"
+
+
+def nodata_mask(arr: np.ma.MaskedArray) -> np.ndarray:
+    """Where the unwrapped raster actually has no data.
+
+    Taken from the array's own mask rather than inferred from the values.
+    Inferring it -- `np.ma.filled(arr, 0) == 0` -- discards every pixel whose
+    unwrapped phase is exactly zero, and one pixel is guaranteed to be:
+    `dolphin.timeseries` subtracts the reference pixel's value from the whole
+    array, so the reference pixel is exactly 0.0 by construction.
+    """
+    return np.ma.getmaskarray(arr)
 
 
 def create_output_product(
@@ -220,10 +246,10 @@ def create_output_product(
 
     # Load and process unwrapped phase data, needs more custom masking
     unw_arr_ma = io.load_gdal(unw_filename, masked=True)
+    mask = nodata_mask(unw_arr_ma)
     unw_arr = np.ma.filled(unw_arr_ma, 0)
     del unw_arr_ma
     gc.collect()
-    mask = unw_arr == 0
 
     input_units = io.get_raster_units(unw_filename)
     if not input_units or input_units not in ("meters", "radians"):
@@ -241,7 +267,16 @@ def create_output_product(
     if iono_arr is not None:
         iono_arr = np.asarray(iono_arr, dtype=np.float32)
         if reference_point is not None:
-            iono_arr -= iono_arr[reference_point.row, reference_point.col]
+            ref_val = iono_arr[reference_point.row, reference_point.col]
+            if np.isnan(ref_val):
+                # If reference pixel is NaN, use nanmean of 3x3 area
+                row, col = reference_point.row, reference_point.col
+                row_start = max(0, row - 1)
+                row_end = min(iono_arr.shape[0], row + 2)
+                col_start = max(0, col - 1)
+                col_end = min(iono_arr.shape[1], col + 2)
+                ref_val = np.nanmean(iono_arr[row_start:row_end, col_start:col_end])
+            iono_arr -= ref_val
         disp_arr -= iono_arr
         del iono_arr
         gc.collect()
@@ -686,6 +721,9 @@ def _create_identification_group(
 ) -> None:
     """Create the identification group in the output file."""
     logger.info("Creating /identification group in %s", output_name)
+    # The displacement is made from the configured input polarization
+    polarization = pge_runconfig.input_file_group.polarization
+    polarization = getattr(polarization, "value", polarization)
     with h5netcdf.File(output_name, "a") as f:
         identification_group = f.create_group(IDENTIFICATION_GROUP_NAME)
         _create_dataset(
@@ -722,7 +760,7 @@ def _create_identification_group(
         )
 
         frame_id = pge_runconfig.input_file_group.frame_id
-        url = f"https://search.asf.alaska.edu/#/?dataset=OPERA-S1&productTypes=DISP-S1-STATIC&frame={frame_id}"
+        url = f"https://search.asf.alaska.edu/#/?dataset=OPERA-NI&productTypes=DISP-NI-STATIC&frame={frame_id}"
         _create_dataset(
             group=identification_group,
             name="static_layers_data_access",
@@ -734,11 +772,18 @@ def _create_identification_group(
                 " product. This includes the radar unit look vector for each pixel."
             ),
         )
+        # IEEE radar band thresholds by wavelength (meters)
+        if radar_wavelength > 0.15:
+            radar_band = "L"
+        elif radar_wavelength > 0.075:
+            radar_band = "S"
+        else:
+            radar_band = "C"
         _create_dataset(
             group=identification_group,
             name="radar_band",
             dimensions=(),
-            data="C",
+            data=radar_band,
             fillvalue=None,
             description="Acquired radar frequency band",
         )
@@ -974,7 +1019,7 @@ def _create_identification_group(
             group=identification_group,
             name="acquisition_mode",
             dimensions=(),
-            data="IW",
+            data="SweepSAR",
             fillvalue=None,
             description="Radar acquisition mode for input products",
         )
@@ -982,7 +1027,7 @@ def _create_identification_group(
             group=identification_group,
             name="radar_center_frequency",
             dimensions=(),
-            data=5405000454.33435,
+            data=SPEED_OF_LIGHT / radar_wavelength,
             fillvalue=None,
             description="Radar center frequency of input products",
             attrs={"units": "Hertz"},
@@ -991,7 +1036,7 @@ def _create_identification_group(
             group=identification_group,
             name="source_data_acquisition_polarization",
             dimensions=(),
-            data="VV/VH",
+            data="HH/HV",
             fillvalue=None,
             description="Polarization type of source radar acquisition ",
         )
@@ -999,7 +1044,7 @@ def _create_identification_group(
             group=identification_group,
             name="source_data_polarization",
             dimensions=(),
-            data="HH",
+            data=polarization,
             fillvalue=None,
             description="Radar polarization of input products used",
             attrs={"units": "unitless"},
@@ -1032,7 +1077,7 @@ def _create_identification_group(
             name="source_data_file_list",
             dimensions=(),
             data=",".join(
-                p.stem for p in pge_runconfig.input_file_group.gslc_file_list
+                Path(p).stem for p in pge_runconfig.input_file_group.gslc_file_list
             ),
             fillvalue=None,
             description=(
@@ -1126,7 +1171,7 @@ def _create_identification_group(
             group=identification_group,
             name="product_data_polarization",
             dimensions=(),
-            data="VV",
+            data=polarization,
             fillvalue=None,
             description="Radar polarization of displacement products",
         )
@@ -1170,7 +1215,7 @@ def _create_identification_group(
             name="product_data_access",
             dimensions=(),
             data=(
-                "https://search.asf.alaska.edu/#/?dataset=OPERA-S1&productTypes=DISP-S1"
+                "https://search.asf.alaska.edu/#/?dataset=OPERA-NI&productTypes=DISP-NI"
             ),
             fillvalue=None,
             description=(
@@ -1178,6 +1223,15 @@ def _create_identification_group(
                 " retrieved, expressed as a URL or DOI."
             ),
         )
+
+
+def _ionospheric_correction_label(pge_runconfig: RunConfig) -> str:
+    """Name the GSLC estimator behind the correction, or "None" for GUNW inputs."""
+    if pge_runconfig.dynamic_ancillary_file_group.gunw_files:
+        return "None"
+    if pge_runconfig.get_ionosphere_options().method == "main_diff":
+        return "GSLC main-differential (A, A-B), frequencyB grid"
+    return "GSLC main-side band (A, B), frequencyA grid"
 
 
 def _create_metadata_group(
@@ -1254,6 +1308,36 @@ def _create_metadata_group(
             description=(
                 "The algorithm parameters used in the runconfig YAML file used to"
                 " generate the product."
+            ),
+        )
+        # NetCDF/HDF5 has no boolean type: store the flag as uint8 (0 or 1)
+        use_qfsp_mask = AlgorithmParameters.from_yaml(algo_param_path).use_qfsp_mask
+        _create_dataset(
+            group=metadata_group,
+            name="qfsp_mask_applied",
+            dimensions=(),
+            data=np.uint8(use_qfsp_mask),
+            fillvalue=None,
+            description=(
+                "Whether the QFSP mask (`inputDataExceptionMask` of the input GSLCs)"
+                " was applied during processing. 1 = applied, 0 = not applied."
+            ),
+            attrs={"units": "unitless", "flag_values": np.array([0, 1], np.uint8)},
+            dtype=np.uint8,
+        )
+        # With GUNW files the ionosphere phase screen is read from them; otherwise
+        # it is estimated with the split-spectrum method from frequencyA/B GSLCs
+        iono_from_gunw = bool(pge_runconfig.dynamic_ancillary_file_group.gunw_files)
+        _create_dataset(
+            group=metadata_group,
+            name="ionosphere_correction_source",
+            dimensions=(),
+            data="GUNW" if iono_from_gunw else "frequencyA_frequencyB_split_spectrum",
+            fillvalue=None,
+            description=(
+                "Source of the ionosphere correction. 'GUNW': ionosphere phase screen"
+                " read from the input GUNW files. 'frequencyA_frequencyB_split_"
+                "spectrum': estimated from the frequencyA and frequencyB GSLCs."
             ),
         )
         _create_dataset(
@@ -1463,7 +1547,7 @@ def _create_metadata_group(
             group=metadata_group,
             name="ceos_ionospheric_phase_correction",
             dimensions=(),
-            data="None",
+            data=_ionospheric_correction_label(pge_runconfig),
             fillvalue=None,
             description="Method used to correct for ionospheric phase noise",
         )
@@ -1533,11 +1617,15 @@ def _create_metadata_group(
 
 
 def _get_orbit_direction(cslc_filename: Filename) -> Literal["ascending", "descending"]:
-    with h5py.File(cslc_filename) as hf:
-        out = hf["/identification/orbit_pass_direction"][()]
+    with open_h5_file(cslc_filename) as hf:
+        # NISAR path; fall back to the legacy OPERA-CSLC path for old fixtures.
+        if "/science/LSAR/identification/orbitPassDirection" in hf:
+            out = hf["/science/LSAR/identification/orbitPassDirection"][()]
+        else:
+            out = hf["/identification/orbit_pass_direction"][()]
         if isinstance(out, bytes):
             out = out.decode("utf-8")
-    return out
+    return out.lower()
 
 
 def _get_orbit_type(
@@ -1556,7 +1644,7 @@ def _get_orbit_type(
         "MOE": "Medium precision Orbit Ephemeris",
         "DOE": "custom",
     }
-    with h5py.File(cslc_filename) as hf:
+    with open_h5_file(cslc_filename) as hf:
         out = hf["/science/LSAR/GSLC/metadata/orbit/orbitType"][()]
         if isinstance(out, bytes):
             out = out.decode("utf-8")
@@ -1738,13 +1826,11 @@ def _create_grid_mapping(
     dset.attrs.update(crs.to_cf())
     # Also add the GeoTransform
     gt_string = " ".join([str(x) for x in gt])
-    dset.attrs.update(
-        {
-            "GeoTransform": gt_string,
-            "units": "unitless",
-            "long_name": "Dummy variable with geo-referencing metadata in attributes",
-        }
-    )
+    dset.attrs.update({
+        "GeoTransform": gt_string,
+        "units": "unitless",
+        "long_name": "Dummy variable with geo-referencing metadata in attributes",
+    })
 
     return dset
 
@@ -1756,12 +1842,30 @@ class CompressedSLCInfo(NamedTuple):
     comp_slc_file: Path
     output_dir: Path
     opera_cslc_file: Path
+    # Full HDF5 path of the SLC dataset, e.g. /science/LSAR/GSLC/grids/frequencyA/HH
+    subdataset: str = NISAR_DATASET_NAME
+    # GeoTIFF with the combined validity mask of all the inputs of this run (1 = valid)
+    mask_file: Optional[Path] = None
+    # GeoTIFF with the combined QFSP (`inputDataExceptionMask`) mask (1 = valid)
+    qfsp_mask_file: Optional[Path] = None
 
 
 def process_compressed_slc(info: CompressedSLCInfo) -> Path:
-    """Make one compressed SLC output product."""
-    # burst_id, comp_slc_file, output_dir, opera_cslc_file = info
-    comp_slc_file, output_dir, opera_cslc_file = info
+    """Make one compressed SLC output product.
+
+    The file mirrors the layout of a NISAR GSLC, so every reader of GSLCs (frame
+    bounds, center frequency, dolphin's subdataset readers) works on it unchanged:
+    ``<grids/frequencyX>/{<pol>, amplitude_dispersion, xCoordinates, yCoordinates,
+    xCoordinateSpacing, yCoordinateSpacing, projection, centerFrequency}``.
+    """
+    (
+        comp_slc_file,
+        output_dir,
+        opera_cslc_file,
+        subdataset,
+        mask_file,
+        qfsp_mask_file,
+    ) = info
     date_str = format_dates(*get_dates(comp_slc_file.stem))
 
     name = COMPRESSED_SLC_TEMPLATE.format(date_str=date_str)
@@ -1782,33 +1886,55 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
     attrs = {"units": "unitless"}
     attrs.update(metadata_dict)
 
-    *parts, dset_name = NISAR_DATASET_NAME.split("/")
-    dispersion_dset_name = "amplitude_dispersion"
+    *parts, dset_name = subdataset.split("/")
+    dispersion_dset_name = AMPLITUDE_DISPERSION_DSET
     group_name = "/".join(parts)
+    frequency = parts[-1]
+    epsg = crs.to_epsg()
+    if epsg is None:
+        msg = f"Could not determine an EPSG code from the CRS of {comp_slc_file}"
+        raise ValueError(msg)
+
     logger.info(f"Writing {outname}")
     with h5py.File(outname, "w") as hf:
         # add type to root for GDAL recognition of complex datasets in NetCDF
         ctype = h5py.h5t.py_create(np.complex64)
         ctype.commit(hf["/"].id, np.bytes_("complex64"))
 
-    # COMPASS used "_coordinates" instead of "x"/"y"
-    x_name, y_name = "x_coordinates", "y_coordinates"
+    # Same names as the NISAR GSLC grid group
+    x_name, y_name = "xCoordinates", "yCoordinates"
     grid_mapping_dset_name = "projection"
+    y_arr, x_arr = _create_yx_arrays(gt, shape)
     with h5netcdf.File(outname, mode="a", invalid_netcdf=True) as f:
         f.attrs.update(attrs)
 
         data_group = f.create_group(group_name)
-        # COMPASS used "projection" instead of "spatial_ref"
-        _create_grid_mapping(
-            group=data_group, crs=crs, gt=gt, name=grid_mapping_dset_name
+        data_group.dimensions = {y_name: y_arr.size, x_name: x_arr.size}
+
+        # `projection` holds the EPSG code, with CF/GeoTransform info as attributes
+        proj_var = data_group.create_variable(
+            grid_mapping_dset_name, (), data=epsg, dtype=np.int32
         )
-        _create_yx_dsets(
-            group=data_group,
-            gt=gt,
-            shape=shape,
-            include_time=False,
-            x_name=x_name,
-            y_name=y_name,
+        proj_var.attrs.update(crs.to_cf())
+        proj_var.attrs.update({
+            "epsg_code": epsg,
+            "GeoTransform": " ".join(str(v) for v in gt),
+            "units": "unitless",
+            "long_name": "Dummy variable with geo-referencing metadata in attributes",
+        })
+        for name, arr in ((y_name, y_arr), (x_name, x_arr)):
+            coord_var = data_group.create_variable(name, (name,), data=arr, dtype=float)
+            coord_var.attrs.update({
+                "standard_name": f"projection_{name[0]}_coordinate",
+                "long_name": f"{name[0]} coordinate of projection",
+                "units": "meters",
+            })
+        # gt = (x_origin, x_res, 0, y_origin, 0, y_res); y_res is negative
+        data_group.create_variable(
+            "xCoordinateSpacing", (), data=float(gt[1]), dtype=np.float64
+        )
+        data_group.create_variable(
+            "yCoordinateSpacing", (), data=float(gt[5]), dtype=np.float64
         )
 
         # Create empty datasets; filled blockwise below to avoid allocating
@@ -1820,14 +1946,12 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             fillvalue=np.nan + 0j,
             **HDF5_OPTS,
         )
-        slc_var.attrs.update(
-            {
-                **attrs,
-                "long_name": "Compressed SLC",
-                "description": "Compressed SLC product",
-                "grid_mapping": grid_mapping_dset_name,
-            }
-        )
+        slc_var.attrs.update({
+            **attrs,
+            "long_name": "Compressed SLC",
+            "description": "Compressed SLC product",
+            "grid_mapping": grid_mapping_dset_name,
+        })
 
         disp_var = data_group.create_variable(
             dispersion_dset_name,
@@ -1836,39 +1960,200 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             fillvalue=np.nan,
             **HDF5_OPTS,
         )
-        disp_var.attrs.update(
-            {
-                "units": "unitless",
-                "long_name": "Amplitude Dispersion",
-                "description": "Amplitude dispersion for the compressed SLC files.",
-                "grid_mapping": grid_mapping_dset_name,
-            }
-        )
+        disp_var.attrs.update({
+            "units": "unitless",
+            "long_name": "Amplitude Dispersion",
+            "description": "Amplitude dispersion for the compressed SLC files.",
+            "grid_mapping": grid_mapping_dset_name,
+        })
 
-    # Fill both datasets one strip at a time using iter_blocks
-    slc_dset_path = f"{group_name}/{dset_name}"
-    disp_dset_path = f"{group_name}/{dispersion_dset_name}"
-    with h5py.File(outname, "a") as hf:
-        slc_dset = hf[slc_dset_path]
-        disp_dset = hf[disp_dset_path]
-        for row_slice, _col_slice in io.iter_blocks(shape, block_shape=(512, xsize)):
-            # Band 1: complex SLC; COMPASS used `truncate_mantissa` default, 10 bits
-            slc_block = io.load_gdal(comp_slc_file, band=1, rows=row_slice).astype(
-                np.complex64
+        if mask_file is not None:
+            # Same dataset name and encoding as a GSLC `mask` (>= 1 valid, 0 invalid)
+            mask_var = data_group.create_variable(
+                GSLC_MASK_DSET,
+                dimensions=[y_name, x_name],
+                dtype=np.uint8,
+                fillvalue=0,
+                **HDF5_OPTS,
             )
-            round_mantissa(slc_block, keep_bits=10)
-            slc_dset[row_slice, :] = slc_block
+            mask_var.attrs.update({
+                "long_name": "valid sample mask",
+                "description": (
+                    "Combined validity mask of all the inputs used up to this"
+                    " compressed SLC. 1 where valid in every input, 0 elsewhere."
+                ),
+                "grid_mapping": grid_mapping_dset_name,
+            })
 
-            # Band 2: amplitude dispersion
-            disp_block = io.load_gdal(
-                comp_slc_file, band=2, rows=row_slice
-            ).real.astype(np.float32)
-            round_mantissa(disp_block, keep_bits=10)
-            disp_dset[row_slice, :] = disp_block
+        if qfsp_mask_file is not None:
+            # Same dataset name and encoding as a GSLC `inputDataExceptionMask`
+            qfsp_var = data_group.create_variable(
+                GSLC_EXCEPTION_MASK_DSET,
+                dimensions=[y_name, x_name],
+                dtype=np.uint8,
+                fillvalue=0,
+                **HDF5_OPTS,
+            )
+            qfsp_var.attrs.update({
+                "long_name": "input data exception (QFSP) mask",
+                "description": (
+                    "Combined QFSP mask (`inputDataExceptionMask`) of all the"
+                    " inputs used up to this compressed SLC. 1 where valid in"
+                    " every input, 0 elsewhere."
+                ),
+                "grid_mapping": grid_mapping_dset_name,
+            })
 
-    copy_cslc_metadata_to_compressed(opera_cslc_file, outname)
+    # Fill both datasets one strip at a time. Strips are read (and bit-rounded) in
+    # a background thread while the previous strip is compressed and written.
+    def _read_strip(row_slice: slice) -> tuple[np.ndarray, np.ndarray]:
+        # Band 1: complex SLC; COMPASS used `truncate_mantissa` default, 10 bits
+        slc_block = io.load_gdal(comp_slc_file, band=1, rows=row_slice).astype(
+            np.complex64
+        )
+        fast_round_mantissa(slc_block, keep_bits=10)
+        # Band 2: amplitude dispersion
+        disp_block = io.load_gdal(comp_slc_file, band=2, rows=row_slice).real.astype(
+            np.float32
+        )
+        fast_round_mantissa(disp_block, keep_bits=10)
+        return slc_block, disp_block
+
+    with h5py.File(outname, "a") as hf:
+        slc_dset = hf[f"{group_name}/{dset_name}"]
+        disp_dset = hf[f"{group_name}/{dispersion_dset_name}"]
+        _fill_strips((slc_dset, disp_dset), read_strip=_read_strip, shape=shape)
+
+    if mask_file is not None:
+        import rioxarray
+
+        with rioxarray.open_rasterio(mask_file) as da:
+            mask_arr = mask_on_grid(
+                da.squeeze(drop=True), y=y_arr, x=x_arr, crs_wkt=crs.to_wkt()
+            )
+        with h5py.File(outname, "a") as hf:
+            hf[f"{group_name}/{GSLC_MASK_DSET}"][:] = mask_arr
+
+    if qfsp_mask_file is not None:
+        import rioxarray
+
+        with rioxarray.open_rasterio(qfsp_mask_file) as da:
+            qfsp_arr = mask_on_grid(
+                da.squeeze(drop=True), y=y_arr, x=x_arr, crs_wkt=crs.to_wkt()
+            )
+        with h5py.File(outname, "a") as hf:
+            hf[f"{group_name}/{GSLC_EXCEPTION_MASK_DSET}"][:] = qfsp_arr
+
+    copy_cslc_metadata_to_compressed(opera_cslc_file, outname, frequency=frequency)
 
     return outname
+
+
+def _can_write_chunks_directly(dset: h5py.Dataset) -> bool:
+    """Whether `dset` uses exactly the shuffle + gzip(4) pipeline we replicate."""
+    return (
+        dset.chunks is not None
+        and dset.compression == "gzip"
+        and dset.compression_opts == HDF5_OPTS["compression_opts"]
+        and bool(dset.shuffle)
+        and not dset.fletcher32
+        and not dset.scaleoffset
+    )
+
+
+def _shuffle_deflate(chunk: np.ndarray, level: int) -> bytes:
+    """Apply HDF5's shuffle filter followed by deflate to one full chunk."""
+    itemsize = chunk.dtype.itemsize
+    shuffled = np.ascontiguousarray(
+        np.ascontiguousarray(chunk).view(np.uint8).reshape(-1, itemsize).T
+    )
+    return zlib.compress(shuffled, level)
+
+
+def _fill_strips(
+    dsets: Sequence[h5py.Dataset],
+    read_strip: Any,
+    shape: tuple[int, int],
+    strip_rows: int = 512,
+    num_threads: Optional[int] = None,
+) -> None:
+    """Fill `dsets` with `read_strip(row_slice)` one strip of rows at a time.
+
+    Reading the next strip happens in a background thread, and the chunks of the
+    current strip are shuffled/deflated in a thread pool (zlib releases the GIL)
+    then stored with `write_direct_chunk`. The result is the same gzip(4)+shuffle
+    data HDF5 would write itself. Datasets whose filters differ from that are
+    written the normal h5py way (still with the background reading).
+
+    Parameters
+    ----------
+    dsets : Sequence[h5py.Dataset]
+        Datasets to fill, in the order `read_strip` returns arrays. They must all
+        have the same chunk shape.
+    read_strip : Callable[[slice], tuple[np.ndarray, ...]]
+        Returns one 2D array per dataset for the given rows (all columns).
+    shape : tuple[int, int]
+        (rows, cols) of the datasets.
+    strip_rows : int
+        Rows per strip; rounded up to a multiple of the chunk height.
+    num_threads : int, optional
+        Threads for compression. Default is min(8, available CPUs).
+
+    """
+    nrows, ncols = shape
+    chunk_rows, chunk_cols = dsets[0].chunks if dsets[0].chunks else (1, 1)
+    strip_rows = -(-strip_rows // chunk_rows) * chunk_rows
+    direct = all(
+        _can_write_chunks_directly(d) and d.chunks == dsets[0].chunks for d in dsets
+    )
+    if num_threads is None:
+        try:
+            num_threads = len(os.sched_getaffinity(0))
+        except AttributeError:
+            num_threads = os.cpu_count() or 1
+        num_threads = min(8, num_threads)
+    level = HDF5_OPTS["compression_opts"]
+
+    def _compress_job(args: tuple[np.ndarray, int, int, Any]) -> tuple[int, int, bytes]:
+        arr, r, c, fill = args
+        block = arr[r : r + chunk_rows, c : c + chunk_cols]
+        if block.shape != (chunk_rows, chunk_cols):
+            # Edge chunks are stored at full size, padded with the fill value
+            padded = np.full((chunk_rows, chunk_cols), fill, dtype=arr.dtype)
+            padded[: block.shape[0], : block.shape[1]] = block
+            block = padded
+        return r, c, _shuffle_deflate(block, level)
+
+    row_slices = [
+        slice(r0, min(r0 + strip_rows, nrows)) for r0 in range(0, nrows, strip_rows)
+    ]
+    with (
+        ThreadPoolExecutor(max_workers=1) as reader,
+        ThreadPoolExecutor(max_workers=num_threads) as compressor,
+    ):
+        pending = reader.submit(read_strip, row_slices[0]) if row_slices else None
+        for i, row_slice in enumerate(row_slices):
+            assert pending is not None
+            arrays = pending.result()
+            # Start reading the next strip while this one is compressed + written
+            pending = (
+                reader.submit(read_strip, row_slices[i + 1])
+                if i + 1 < len(row_slices)
+                else None
+            )
+            for dset, arr in zip(dsets, arrays, strict=True):
+                if not direct:
+                    dset[row_slice, :] = arr
+                    continue
+                fill = dset.fillvalue
+                jobs = [
+                    (arr, r, c, fill)
+                    for r in range(0, arr.shape[0], chunk_rows)
+                    for c in range(0, ncols, chunk_cols)
+                ]
+                for r, c, data in compressor.map(_compress_job, jobs):
+                    dset.id.write_direct_chunk((row_slice.start + r, c), data)
+            del arrays
 
 
 def _copy_hdf5_dsets(
@@ -1879,7 +2164,7 @@ def _copy_hdf5_dsets(
     error_on_missing: bool = False,
     delete_if_exists: bool = True,
 ) -> None:
-    with h5py.File(source_file, "r") as src, h5py.File(dest_file, "a") as dst:
+    with open_h5_file(source_file, "r") as src, h5py.File(dest_file, "a") as dst:
         for dset_path, new_path in dsets_to_copy:
             if dset_path not in src:
                 msg = f"Dataset or group {dset_path} not found in {source_file}"
@@ -1912,7 +2197,9 @@ def _copy_hdf5_dsets(
 
 
 def copy_cslc_metadata_to_compressed(
-    opera_cslc_file: Filename, output_hdf5_file: Filename
+    opera_cslc_file: Filename,
+    output_hdf5_file: Filename,
+    frequency: str = "frequencyA",
 ) -> None:
     """Copy orbit and metadata datasets from the input CSLC file to the compressed SLC.
 
@@ -1922,21 +2209,23 @@ def copy_cslc_metadata_to_compressed(
         Path to the input CSLC file.
     output_hdf5_file : Filename
         Path to the output compressed SLC file.
+    frequency : str
+        Frequency group (e.g. "frequencyA") whose metadata to copy.
 
     """
-    # TODO: this function requires NISAR datasets and it should be based on frequency
-    # and polarization. Hardcoding for now
     dsets_to_copy = [
         ("/science/LSAR/GSLC/metadata/orbit", None),
+        # Same location as in a GSLC, where `_frequency_to_wavelength` looks
+        (f"/science/LSAR/GSLC/grids/{frequency}/centerFrequency", None),
         # ("/metadata/processing_information/input_burst_metadata/wavelength", None),
         (
-            "/science/LSAR/GSLC/metadata/sourceData/swaths/frequencyA/centerFrequency",
+            f"/science/LSAR/GSLC/metadata/sourceData/swaths/{frequency}/centerFrequency",
             None,
         ),
         # ("/metadata/processing_information/input_burst_metadata/platform_id", None),
         # ("/metadata/processing_information/input_burst_metadata/iw2_mid_range", None),
         (
-            "/science/LSAR/GSLC/metadata/sourceData/processingInformation/parameters/frequencyA/slantRange",
+            f"/science/LSAR/GSLC/metadata/sourceData/processingInformation/parameters/{frequency}/slantRange",
             None,
         ),
         ("/science/LSAR/identification/productSpecificationVersion", None),
@@ -1970,7 +2259,7 @@ def copy_cslc_metadata_to_displacement(
     output_disp_file: Filename,
 ) -> None:
     """Copy metadata from input reference/secondary CSLC files to DISP output."""
-    dsets_to_copy = [("/metadata/orbit", None)]  #          Group
+    dsets_to_copy = [("/science/LSAR/GSLC/metadata/orbit", None)]  #          Group
     for cslc_file, prepend_str in zip(
         [reference_cslc_file, secondary_cslc_file], ["reference_", "secondary_"]
     ):
@@ -2023,6 +2312,8 @@ def create_compressed_products(
     output_dir: Filename,
     cslc_file_list: Sequence[Path],
     max_workers: int = 3,
+    subdataset: str = NISAR_DATASET_NAME,
+    use_qfsp_mask: bool = True,
 ) -> list[Path]:
     """Create all compressed SLC output products.
 
@@ -2039,6 +2330,12 @@ def create_compressed_products(
     max_workers : int
         Number of parallel threads to use to create products.
         Default is 2.
+    subdataset : str
+        HDF5 path of the SLC dataset (`input_options.subdataset`), which sets the
+        frequency/polarization the compressed SLCs are written under.
+    use_qfsp_mask : bool
+        Whether to store the combined QFSP mask (`inputDataExceptionMask`) in the
+        compressed SLCs. Default is True.
 
     Returns
     -------
@@ -2046,32 +2343,78 @@ def create_compressed_products(
         Paths to output compressed SLC files
 
     """
-    compressed_slc_infos = []
-    for _, comp_slc_files in comp_slc_dict.items():
-        for comp_slc_file in comp_slc_files:
-            # Pick out the one that matches the current date
-            ref_date = get_dates(comp_slc_file)[0]
-            valid_date_files = filter_by_date(cslc_file_list, [ref_date])
-            # matching_files = filter_by_burst_id(valid_date_files, burst_id)
-            msg = f"Found {len(valid_date_files)} matching CSLC files for{ref_date}"
-            logger.info(msg)
-            logger.info(valid_date_files)
+    # One mask for all the compressed SLCs of this run: valid where every input is
+    # valid (the masks change from one acquisition to the next).
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".mask_") as mask_dir:
+        mask_file: Optional[Path] = None
+        # Real GSLCs first: the first one sets the grid of the combined mask
+        mask_inputs = sorted(
+            cslc_file_list, key=lambda f: "compressed" in str(f).lower()
+        )
+        try:
+            combined_mask = combine_gslc_masks(
+                mask_inputs, frequency=subdataset.split("/")[-2]
+            )
+            mask_file = Path(mask_dir) / "combined_gslc_mask.tif"
+            combined_mask.rio.to_raster(mask_file, compress="LZW")
+        except Exception as e:
+            logger.warning(
+                f"Could not make the combined GSLC mask: {e}; compressed SLCs will"
+                " not store a mask"
+            )
+            mask_file = None
 
-            cur_opera_cslc = valid_date_files[-1]
-            c = CompressedSLCInfo(comp_slc_file, output_dir, cur_opera_cslc)
-            compressed_slc_infos.append(c)
+        # Same for the QFSP mask, stored separately
+        qfsp_mask_file: Optional[Path] = None
+        if use_qfsp_mask:
+            try:
+                qfsp_mask = combine_gslc_masks(
+                    mask_inputs,
+                    frequency=subdataset.split("/")[-2],
+                    reader=read_gslc_exception_mask,
+                )
+                qfsp_mask_file = Path(mask_dir) / "combined_qfsp_mask.tif"
+                qfsp_mask.rio.to_raster(qfsp_mask_file, compress="LZW")
+            except Exception as e:
+                logger.warning(
+                    f"Could not make the combined QFSP mask: {e}; compressed SLCs"
+                    " will not store a QFSP mask"
+                )
+                qfsp_mask_file = None
 
-    # executor_class = (
-    #     ProcessPoolExecutor if max_workers > 1 else DummyProcessPoolExecutor
-    # )
-    executor_class = DummyProcessPoolExecutor
-    ctx = get_context("spawn")
+        compressed_slc_infos = []
+        for _, comp_slc_files in comp_slc_dict.items():
+            for comp_slc_file in comp_slc_files:
+                # Pick out the one that matches the current date
+                ref_date = get_dates(comp_slc_file)[0]
+                valid_date_files = filter_by_date(cslc_file_list, [ref_date])
+                # matching_files = filter_by_burst_id(valid_date_files, burst_id)
+                msg = f"Found {len(valid_date_files)} matching CSLC files for{ref_date}"
+                logger.info(msg)
+                logger.info(valid_date_files)
 
-    with executor_class(
-        max_workers=max_workers,
-        mp_context=ctx,
-    ) as executor:
-        results = list(executor.map(process_compressed_slc, compressed_slc_infos))
+                cur_opera_cslc = valid_date_files[-1]
+                c = CompressedSLCInfo(
+                    comp_slc_file,
+                    output_dir,
+                    cur_opera_cslc,
+                    subdataset,
+                    mask_file,
+                    qfsp_mask_file,
+                )
+                compressed_slc_infos.append(c)
+
+        # executor_class = (
+        #     ProcessPoolExecutor if max_workers > 1 else DummyProcessPoolExecutor
+        # )
+        executor_class = DummyProcessPoolExecutor
+        ctx = get_context("spawn")
+
+        with executor_class(
+            max_workers=max_workers,
+            mp_context=ctx,
+        ) as executor:
+            results = list(executor.map(process_compressed_slc, compressed_slc_infos))
 
     logger.info("Finished creating all compressed SLC products.")
     return results

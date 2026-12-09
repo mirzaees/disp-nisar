@@ -6,8 +6,10 @@ from collections.abc import Sequence
 from multiprocessing import get_context
 from pathlib import Path
 
+import numba
 import numpy as np
 import shapely.ops
+import xarray as xr
 from dolphin import PathOrStr, io
 from dolphin._types import Bbox, Filename
 from dolphin.constants import SPEED_OF_LIGHT
@@ -20,9 +22,38 @@ from osgeo import gdal
 from shapely.geometry import LinearRing, MultiPolygon, Polygon
 from tqdm.contrib.concurrent import thread_map
 
+from ._streaming import open_h5_file
+
 logger = logging.getLogger(__name__)
 
 gdal.UseExceptions()
+
+
+@numba.njit
+def _round_bits_inplace(x: np.ndarray, mask_bits: int) -> None:
+    """Round-to-nearest-even the low `mask_bits` of int32-viewed float32 values."""
+    mask = (np.int32(-1) >> mask_bits) << mask_bits
+    half_quantum = (np.int32(1) << (mask_bits - 1)) - 1
+    for i in range(x.size):
+        v = x[i]
+        v += ((v >> mask_bits) & 1) + half_quantum
+        x[i] = v & mask
+
+
+def fast_round_mantissa(z: np.ndarray, keep_bits: int = 10) -> None:
+    """Zero out mantissa bits of a float32/complex64 array in place.
+
+    Gives the same result as `dolphin.io.round_mantissa`, in one pass with no
+    temporaries (much faster on large strips). Other dtypes use dolphin's version.
+    """
+    if z.dtype not in (np.float32, np.complex64) or not z.flags.c_contiguous:
+        io.round_mantissa(z, keep_bits=keep_bits)
+        return
+    if not 0 <= keep_bits < 23:
+        io.round_mantissa(z, keep_bits=keep_bits)  # keeps its own validation
+        return
+    as_int = z.view(np.float32).reshape(-1).view(np.int32)
+    _round_bits_inplace(as_int, 23 - keep_bits)
 
 
 def _update_snaphu_conncomps(
@@ -290,7 +321,7 @@ def _convert_meters_to_radians(
 
 
 def get_nisar_frame_bbox(
-    cslc_file: Path,
+    cslc_file: PathOrStr,
     frequency: str = "frequencyA",
     polarization: str = "HH",  # noqa: ARG001
 ) -> tuple[int, Bbox]:
@@ -315,11 +346,9 @@ def get_nisar_frame_bbox(
     ValueError: If required metadata is missing
 
     """
-    if cslc_file.suffix in {".h5", ".hdf5"}:
-        import h5py
-
+    if Path(cslc_file).suffix in {".h5", ".hdf5"}:
         # Read CRS and bounds directly from NISAR HDF5 metadata
-        with h5py.File(cslc_file, "r") as h5f:
+        with open_h5_file(cslc_file, "r") as h5f:
             grid_group = h5f[f"science/LSAR/GSLC/grids/{frequency}"]
             epsg = int(grid_group["projection"][()])
 
@@ -336,10 +365,8 @@ def get_nisar_frame_bbox(
                 float(y_coords.max()) + abs(y_spacing) / 2,
             )
     else:
-        import h5py
-
         # Alternative format handling (non-NISAR HDF5)
-        with h5py.File(cslc_file, "r") as src:
+        with open_h5_file(cslc_file, "r") as src:
             epsg = src["data"]["spatial_ref"][()]
             data = src["data"]
 
@@ -354,7 +381,198 @@ def get_nisar_frame_bbox(
 
 
 def _frequency_to_wavelength(frequency: str, gslc_file: Filename) -> float:
+    import re
+
+    from opera_utils import is_remote_url
+    from opera_utils._remote import open_h5 as open_remote_h5
+
     dset = f"/science/LSAR/GSLC/grids/{frequency}/centerFrequency"
-    center_frequency = _get_dset_and_attrs(filename=gslc_file, dset_name=dset)[0]
+    file_str = str(gslc_file)
+    # Normalize malformed URLs missing one slash (e.g., https:/ -> https://)
+    file_str = re.sub(r"^(https?|s3):/(?!/)", r"\1://", file_str)
+
+    if is_remote_url(file_str):
+        with open_remote_h5(file_str) as hf:
+            center_frequency = float(hf[dset][()])
+    else:
+        center_frequency = _get_dset_and_attrs(filename=file_str, dset_name=dset)[0]
     wavelength = SPEED_OF_LIGHT / center_frequency
     return wavelength
+
+
+def _intersect_masks(
+    mask_filenames: list[Filename],
+    output_filename: Filename | None = None,
+) -> Path:
+    """Create an intersect mask from `mask_filenames`.
+
+    Parameters
+    ----------
+    mask_filenames : list[PathOrStr]`
+        The file path of the existing mask files. This masks specifies pixels that
+        are valid (1) or invalid (0).
+    output_filename : PathOrStr, optional, default=None
+        The file path where the combined mask will be saved.
+        If None, creates "combined_mask.tif" in the same directory as `mask_filename`
+
+    Returns
+    -------
+    Path
+        The path to the created intersected mask file.
+
+    """
+    if not mask_filenames:
+        raise ValueError("The list of mask filenames cannot be empty.")
+
+    # Resolve input paths
+    input_paths = [Path(f) for f in mask_filenames]
+
+    # Read and intersect masks
+    combined_mask = None
+
+    for mask_filename in input_paths:
+        mask_data = io.load_gdal(mask_filename).astype(bool)
+        # Logical AND operation
+        if combined_mask is not None:
+            combined_mask = combined_mask & mask_data
+        else:
+            combined_mask = mask_data
+
+    if output_filename is None:
+        output_filename = Path(mask_filename).parent / "combined_mask.tif"
+    io.write_arr(
+        like_filename=mask_filename, arr=combined_mask, output_name=output_filename
+    )
+    return Path(output_filename)
+
+
+def gslc_pixel_spacing(
+    gslc_file: Filename,
+    frequency: str = "frequencyA",
+) -> tuple[float, float]:
+    """Read pixel spacing (y, x) in metres from a GSLC HDF5 file.
+
+    Parameters
+    ----------
+    gslc_file : Filename
+        Path to a NISAR GSLC HDF5 file.
+    frequency : str
+        Frequency band group, e.g. ``"frequencyA"`` or ``"frequencyB"``.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(y_spacing, x_spacing)`` in metres, both positive.
+
+    """
+    group = f"/science/LSAR/GSLC/grids/{frequency}"
+    with xr.open_dataset(
+        gslc_file, group=group, decode_timedelta=True, phony_dims="sort"
+    ) as ds:
+        y_spacing = abs(float(ds["yCoordinateSpacing"].values))
+        x_spacing = abs(float(ds["xCoordinateSpacing"].values))
+    return y_spacing, x_spacing
+
+
+def half_window_to_resolution(
+    half_window: tuple[int, int],
+    gslc_file: Filename,
+    frequency: str = "frequencyA",
+) -> tuple[float, float]:
+    """Full window extent in metres: ``(2 * half + 1) * pixel_spacing``.
+
+    Parameters
+    ----------
+    half_window : tuple[int, int]
+        ``(half_row, half_col)`` half-window sizes in pixels.
+    gslc_file : Filename
+        Path to a NISAR GSLC HDF5 file.
+    frequency : str
+        Frequency band, e.g. ``"frequencyA"`` or ``"frequencyB"``.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(y_extent, x_extent)`` in metres.
+
+    """
+    y_spacing, x_spacing = gslc_pixel_spacing(gslc_file, frequency=frequency)
+    half_row, half_col = half_window
+    return (2 * half_row + 1) * y_spacing, (2 * half_col + 1) * x_spacing
+
+
+def strides_to_resolution(
+    strides: tuple[int, int],
+    gslc_file: Filename,
+    frequency: str = "frequencyA",
+) -> tuple[float, float]:
+    """Convert dolphin strides to output pixel spacing in metres.
+
+    Parameters
+    ----------
+    strides : tuple[int, int]
+        ``(row_stride, col_stride)`` — number of input pixels per output pixel.
+    gslc_file : Filename
+        Path to a NISAR GSLC HDF5 file.
+    frequency : str
+        Frequency band, e.g. ``"frequencyA"`` or ``"frequencyB"``.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(y_spacing, x_spacing)`` of the output grid in metres.
+
+    """
+    y_spacing, x_spacing = gslc_pixel_spacing(gslc_file, frequency=frequency)
+    row_stride, col_stride = strides
+    return row_stride * y_spacing, col_stride * x_spacing
+
+
+def phase_similarity_resolution(
+    gslc_file: Filename,
+    search_radius: int = 11,
+    frequency: str = "frequencyA",
+) -> tuple[float, float]:
+    """Resolution of the phase similarity output in metres.
+
+    Uses dolphin's sequential default ``search_radius=11``;
+    full window = ``(2 * search_radius + 1)`` pixels in each direction.
+
+    Parameters
+    ----------
+    gslc_file : Filename
+        Path to a NISAR GSLC HDF5 file.
+    search_radius : int
+        Half-size of the similarity search window.
+    frequency : str
+        Frequency band, e.g. ``"frequencyA"`` or ``"frequencyB"``.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(y_extent, x_extent)`` in metres.
+
+    """
+    y_spacing, x_spacing = gslc_pixel_spacing(gslc_file, frequency=frequency)
+    window = 2 * search_radius + 1
+    return window * y_spacing, window * x_spacing
+
+
+def max_shp_pixels(half_window: tuple[int, int]) -> int:
+    """Maximum number of SHP pixels in a half-window neighbourhood.
+
+    Full window = ``(2*half_row+1) x (2*half_col+1)``, minus the centre pixel.
+
+    Parameters
+    ----------
+    half_window : tuple[int, int]
+        ``(half_row, half_col)`` half-window sizes in pixels.
+
+    Returns
+    -------
+    int
+        Total number of neighbour pixels (excluding centre).
+
+    """
+    half_row, half_col = half_window
+    return (2 * half_row + 1) * (2 * half_col + 1) - 1

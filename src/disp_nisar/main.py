@@ -21,23 +21,30 @@ from dolphin.workflows.displacement import run as run_displacement
 from opera_utils import get_dates, group_by_date
 
 from disp_nisar import __version__, product
+from disp_nisar._log import InputValidationError
 from disp_nisar._masking import (
+    combine_gslc_masks,
     create_mask_from_distance,  # , create_layover_shadow_masks
+    read_gslc_exception_mask,
 )
 from disp_nisar._ps import precompute_ps
-from disp_nisar.ionosphere import read_ionosphere_phase_screen
-from disp_nisar.pge_runconfig import AlgorithmParameters, RunConfig
-
-from ._reference import ReferencePoint, read_reference_point
-from ._utils import (
+from disp_nisar._reference import ReferencePoint, read_reference_point
+from disp_nisar._remote_input import trim_staged_slc_arrays
+from disp_nisar._utils import (
     _convert_meters_to_radians,
     _create_correlation_images,
     _frequency_to_wavelength,
+    _intersect_masks,
     _update_snaphu_conncomps,
     _update_spurt_conncomps,
 )
+from disp_nisar.ionosphere import get_ionosphere_phase_screen
+from disp_nisar.ionosphere.options import IonosphereOptions
+from disp_nisar.pge_runconfig import AlgorithmParameters, RunConfig
 
 logger = logging.getLogger(__name__)
+
+__all__ = ["InputValidationError"]
 
 
 @log_runtime
@@ -64,8 +71,28 @@ def run(
     # Save the start for a metadata field
     processing_start_datetime = datetime.now(timezone.utc)
 
+    main_diff_options = _get_main_diff_options(cfg, pge_runconfig)
+
     # Add a check to fail if passed duplicate dates area passed
     _assert_no_duplicate_dates(cfg.cslc_file_list)
+    _assert_compressed_slcs_consecutive(cfg.cslc_file_list)
+
+    # Fail fast on a malformed input stack before the expensive workflow runs.
+    # `run_input_prechecks` (default true) gates every numbered check; 2001 is
+    # gated in `RunConfig.to_workflow`, which has already run by this point.
+    if pge_runconfig.run_input_prechecks:
+        _assert_no_compressed_slc_conflicts(
+            cfg.cslc_file_list, pge_runconfig.primary_executable.product_type
+        )
+        if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
+            _assert_forward_mode_compressed(cfg.cslc_file_list)
+        _assert_no_large_temporal_gaps(cfg.cslc_file_list)
+    else:
+        logger.warning(
+            "run_input_prechecks is false: skipping input-validation prechecks"
+            " 1000-2001. A malformed input GSLC list will now fail inside the"
+            " workflow, or not at all."
+        )
 
     # Handle forward mode - get second to last date for re-referencing
     gslc_dates = [get_dates(f)[0] for f in cfg.cslc_file_list]
@@ -89,27 +116,72 @@ def run(
                 second_to_last_date + timedelta(days=1)
             )
 
-    # Setup the binary mask as dolphin expects
-    if pge_runconfig.dynamic_ancillary_file_group.mask_file:
-        water_binary_mask = cfg.work_directory / "water_binary_mask.tif"
-        create_mask_from_distance(
-            water_distance_file=pge_runconfig.dynamic_ancillary_file_group.mask_file,
-            output_file=water_binary_mask,
-            # Set a little conservative for the general processing
-            land_buffer=1,
-            ocean_buffer=1,
-        )
-        cfg.mask_file = water_binary_mask
-    else:
-        water_binary_mask = None
+    algorithm_parameters = AlgorithmParameters.from_yaml(
+        pge_runconfig.dynamic_ancillary_file_group.algorithm_parameters_file
+    )
+    # Whether to use the QFSP mask (`inputDataExceptionMask`) of the GSLCs
+    use_qfsp_mask = algorithm_parameters.use_qfsp_mask
 
-    # TODO: There is no layover/shadow mask in static layers, what to do instead?
-    # if len(cfg.correction_options.geometry_files) > 0:
-    #     layover_binary_mask_files = create_layover_shadow_masks(
-    #         cslc_static_files=cfg.correction_options.geometry_files,
-    #         output_dir=cfg.work_directory / "layover_shadow_masks",
-    #     )
-    #     cfg.layover_shadow_mask_files = layover_binary_mask_files
+    # Get the first non-compressed CSLC file for mask generation
+    first_non_compressed = next(
+        (f for f in cfg.cslc_file_list if "compressed" not in f.name.lower()),
+        cfg.cslc_file_list[0],
+    )
+
+    _prepare_masks(
+        cfg,
+        pge_runconfig,
+        frequency=(
+            pge_runconfig.input_file_group.frequency
+            if isinstance(pge_runconfig.input_file_group.frequency, str)
+            else pge_runconfig.input_file_group.frequency.value
+        ),
+        use_qfsp_mask=use_qfsp_mask,
+    )
+
+    # Build a layover/shadow mask from the GSLC radarGrid datacubes + DEM.
+    # This replaces the OPERA-CSLC nodata-mask path (which doesn't apply to
+    # NISAR) and gives wrapped_phase a real per-frame mask.
+    dem_file = pge_runconfig.dynamic_ancillary_file_group.dem_file
+    if dem_file is not None and not cfg.layover_shadow_mask_files:
+        from disp_nisar._geometry import prepare_geometry_layers
+
+        geometry_dir = cfg.work_directory / "geometry"
+        try:
+            template_raster = _build_frame_template(
+                first_non_compressed,
+                frequency=(
+                    pge_runconfig.input_file_group.frequency
+                    if isinstance(pge_runconfig.input_file_group.frequency, str)
+                    else pge_runconfig.input_file_group.frequency.value
+                ),
+                output_path=geometry_dir / "frame_template.tif",
+            )
+            geometry_layers = prepare_geometry_layers(
+                gslc_path=first_non_compressed,
+                dem_path=dem_file,
+                output_dir=geometry_dir,
+                template_raster=template_raster,
+                n_workers=cfg.worker_settings.n_parallel_bursts or 4,
+            )
+            cfg.layover_shadow_mask_files = [geometry_layers["layover_shadow_mask"]]
+            cfg.correction_options.geometry_files = [
+                geometry_layers["incidence_angle"],
+                geometry_layers["los_east"],
+                geometry_layers["los_north"],
+            ]
+            logger.info(
+                f"Layover/shadow mask: {geometry_layers['layover_shadow_mask']}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to prepare layover/shadow mask: {e}; continuing without it"
+            )
+    elif dem_file is None:
+        logger.info(
+            "No DEM provided in dynamic_ancillary_file_group; skipping layover/shadow"
+            " mask generation"
+        )
 
     if any("compressed" in f.name.lower() for f in cfg.cslc_file_list):
         # If we are passed Compressed SLCs, combine the old amplitudes with the
@@ -125,13 +197,22 @@ def run(
 
     # Run dolphin's displacement workflow
     # Note: For NISAR, there's no stitching needed since it's one huge frame
-    out_paths = run_displacement(cfg=cfg, debug=debug)
+    out_paths = run_displacement(cfg=cfg, debug=debug, raise_on_empty=False)
 
     assert out_paths.timeseries_paths is not None
     assert out_paths.timeseries_residual_paths is not None
 
+    # The block outputs have been stitched into full-frame rasters; everything
+    # downstream (timeseries, ionosphere, create_products) reads those.
+    # _prune_block_dirs(cfg.work_directory)
+
     # Handle forward mode re-referencing
-    if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
+    is_forward = pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD"
+    # `forward_redo_reference: false` arrives here as dolphin's anchor flag.
+    anchored = getattr(cfg.interferogram_network, "compressed_reference_anchor", False)
+    if is_forward and anchored:
+        logger.info("Keeping the time series referenced to the compressed SLC epoch")
+    elif is_forward:
         from dolphin.timeseries import _redo_reference
 
         logger.info(f"Re-referencing time series rasters {out_paths.timeseries_paths}")
@@ -145,6 +226,9 @@ def run(
         out_paths.timeseries_paths = final_ts_paths
         out_paths.timeseries_residual_paths = final_residual_paths
 
+    # Preserve the full network before product-date filtering.
+    full_out_paths = out_paths
+
     # Filter by last processed date
     if last_processed := pge_runconfig.input_file_group.last_processed:
         logger.info(f"Filtering outputs before {last_processed}")
@@ -154,17 +238,120 @@ def run(
 
     # Obtain wavelength based on frequency
     wavelength = _frequency_to_wavelength(
-        pge_runconfig.input_file_group.frequency, cfg.cslc_file_list[0]
+        pge_runconfig.input_file_group.frequency, first_non_compressed
     )
 
-    # Read the ionosphere phase screen for timeseries from GUNW files
-    out_paths.ionospheric_corrections = read_ionosphere_phase_screen(
-        pge_runconfig.dynamic_ancillary_file_group.gunw_files,
-        out_paths.timeseries_paths,
-        frequency=pge_runconfig.input_file_group.frequency,
-        polarization=pge_runconfig.input_file_group.polarization,
+    # IONOSPHERE
+    if main_diff_options is not None:
+        out_paths.ionospheric_corrections = _run_main_diff_workflow(
+            cfg,
+            pge_runconfig,
+            full_out_paths,
+            out_paths.timeseries_paths,
+            main_diff_options,
+            debug,
+        )
+    elif not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
+        from disp_nisar.ionosphere import (
+            get_center_frequencies,
+            run_ionosphere_estimation,
+        )
+
+        # if GUNW are not specified, run splitspectrum based on freq.A/B
+        # load algorithm_ionosphere_parameters.yaml for freq.B
+        cfg_freqB = pge_runconfig.to_workflow(
+            frequency="frequencyB", scratch_suffix="_freqB"
+        )
+        # Mirror freqA spatial extent so freqB processes the same area
+        # pge_runconfig.py:521-523 always overwrites bounds from the frame_id lookup
+        cfg_freqB.output_options.bounds = cfg.output_options.bounds
+        cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
+        cfg_freqB.output_options.epsg = cfg.output_options.epsg
+        # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
+        # (different stride/posting), so the same indices point to a different
+        # place on the ground (and can land on an all-NaN area, which zeroes the
+        # whole freqB timeseries). Let dolphin pick a valid freqB reference;
+        # `estimate_pair_ionosphere` re-references freqB to the freqA reference
+        # point geographically after resampling onto the freqA grid.
+        cfg_freqB.timeseries_options.reference_point = None
+
+        # Build the GSLC/QFSP/water masks on the freqB grid (same steps as freqA)
+        _prepare_masks(
+            cfg_freqB,
+            pge_runconfig,
+            frequency="frequencyB",
+            use_qfsp_mask=use_qfsp_mask,
+        )
+
+        # Note: implement and test carying compressed slcs
+        # with forward/historical mode, for workflow with freqB
+        # probably keep it same as freqA to keep it consistent
+        out_paths_freqB = run_displacement(
+            cfg=cfg_freqB, debug=debug, raise_on_empty=False
+        )
+
+        assert out_paths_freqB.timeseries_paths is not None
+        assert out_paths_freqB.timeseries_residual_paths is not None
+
+        if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
+            from dolphin.timeseries import _redo_reference
+
+            logger.info(
+                f"Re-referencing time series rasters {out_paths_freqB.timeseries_paths}"
+            )
+            logger.info(f"Setting output reference to {second_to_last_date}")
+            _redo_reference(
+                out_paths_freqB.timeseries_paths,
+                out_paths_freqB.timeseries_residual_paths,
+                second_to_last_date,
+                bad_pixel_mask=np.ma.nomask,
+            )
+
+        # freqB only feeds split-spectrum ionosphere via its timeseries (built
+        # from the stitched result) and its compressed SLCs are not carried
+        # forward, so clear its per-block trees entirely.
+        # _prune_block_dirs(cfg_freqB.work_directory)
+
+        # Run split-spectrum ionosphere estimation for freq.B and freq.A
+        # use runconfigs as input to run_ionosphere_estimation.
+        f_A, f_B = get_center_frequencies(first_non_compressed)
+        out_paths.ionospheric_corrections = [
+            iono_path
+            for _, iono_path, _ in run_ionosphere_estimation(
+                ts_dir_A=cfg.work_directory / "timeseries",  # TODO: use out_paths
+                ts_dir_B=cfg_freqB.work_directory / "timeseries",
+                out_dir=cfg.work_directory / "ionosphere",
+                output_timeseries_paths=out_paths.timeseries_paths,
+                f_A=f_A,
+                f_B=f_B,
+                smooth_sigma=5.0,  # expose smoothing as a parameter.
+            )
+        ]
+    else:
+        # Read the ionosphere phase screen for timeseries from GUNW files
+        out_paths.ionospheric_corrections = get_ionosphere_phase_screen(
+            pge_runconfig.dynamic_ancillary_file_group.gunw_files,
+            out_paths.timeseries_paths,
+            frequency=pge_runconfig.input_file_group.frequency,
+            polarization=pge_runconfig.input_file_group.polarization,
+        )
+
+    # The displacement workflows (freqA above, and freqB for split-spectrum)
+    # have now consumed the input SLC arrays. create_products only reads
+    # metadata/coordinates, so reclaim disk by stripping the heavy SLC pixel
+    # arrays from any GSLCs we staged (user-provided originals are left alone).
+    polarization = pge_runconfig.input_file_group.polarization
+    if not isinstance(polarization, str):
+        polarization = polarization.value
+    trim_staged_slc_arrays(
+        cfg.cslc_file_list,
+        stage_dir=pge_runconfig.product_path_group.scratch_path / "stage_inputs",
+        frequencies=("frequencyA", "frequencyB"),
+        polarization=polarization,
     )
 
+    # Note: move correcting nominal displacement with ionosphere inside the
+    # create_products function, or just pulling it out from iono_corrected dir
     create_products(
         out_paths=out_paths,
         cfg=cfg,
@@ -179,6 +366,281 @@ def run(
     logger.info(f"Maximum memory usage: {max_mem:.2f} GB")
     logger.info(f"Config file dolphin version: {cfg._dolphin_version}")
     logger.info(f"Current running disp_nisar version: {__version__}")
+
+
+def _prepare_masks(
+    cfg: DisplacementWorkflow,
+    pge_runconfig: RunConfig,
+    frequency: str,
+    use_qfsp_mask: bool,
+) -> None:
+    """Build the GSLC/QFSP/water masks for `frequency` and set `cfg.mask_file`.
+
+    The masks are created on the grid of `frequency` (using the strides of
+    `cfg.output_options`) and written in `cfg.work_directory`.
+    """
+    cfg.work_directory.mkdir(exist_ok=True, parents=True)
+
+    # Create GSLC mask first (in native GSLC CRS - UTM).
+    # The mask differs between acquisitions, so combine the masks of all the inputs
+    # (real GSLCs, and the compressed SLCs, which store the mask of what they cover).
+    gslc_mask_file = cfg.work_directory / "gslc_mask.tif"
+
+    # Real GSLCs first: the first one sets the grid of the combined masks
+    mask_inputs = sorted(
+        cfg.cslc_file_list, key=lambda f: "compressed" in f.name.lower()
+    )
+    strides_dict = cfg.output_options.strides.model_dump()
+    mask_frequency = frequency
+    mask_strides = (strides_dict["y"], strides_dict["x"])
+
+    try:
+        logger.info(f"Creating GSLC mask from {len(mask_inputs)} inputs")
+        gslc_mask_strided = combine_gslc_masks(
+            mask_inputs, frequency=mask_frequency, strides=mask_strides
+        )
+        # Save the xarray DataArray as GeoTIFF in native GSLC CRS
+        gslc_mask_strided.rio.to_raster(
+            gslc_mask_file, compress="LZW", tiled=True, blockxsize=256, blockysize=256
+        )
+        logger.info(f"GSLC mask created at {gslc_mask_file} in native CRS")
+    except Exception as e:
+        logger.warning(f"Failed to create GSLC mask: {e}; continuing without it")
+        gslc_mask_file = None
+
+    # Separate QFSP mask (`inputDataExceptionMask`, 0 = invalid), combined over all
+    # the inputs (the compressed SLCs store the combined QFSP mask of what they cover)
+    qfsp_mask_file: Path | None = None
+    if use_qfsp_mask:
+        qfsp_mask_file = cfg.work_directory / "qfsp_mask.tif"
+        try:
+            qfsp_mask_strided = combine_gslc_masks(
+                mask_inputs,
+                frequency=mask_frequency,
+                strides=mask_strides,
+                reader=read_gslc_exception_mask,
+            )
+            qfsp_mask_strided.rio.to_raster(
+                qfsp_mask_file,
+                compress="LZW",
+                tiled=True,
+                blockxsize=256,
+                blockysize=256,
+            )
+            logger.info(f"QFSP mask created at {qfsp_mask_file} in native CRS")
+        except Exception as e:
+            logger.warning(f"Failed to create QFSP mask: {e}; continuing without it")
+            qfsp_mask_file = None
+    else:
+        logger.info("Not using the QFSP mask (`use_qfsp_mask` is false)")
+
+    # Setup the water mask and warp to match GSLC CRS
+    if pge_runconfig.dynamic_ancillary_file_group.mask_file:
+        water_binary_mask_latlon = cfg.work_directory / "water_binary_mask_latlon.tif"
+        create_mask_from_distance(
+            water_distance_file=pge_runconfig.dynamic_ancillary_file_group.mask_file,
+            output_file=water_binary_mask_latlon,
+            # Set a little conservative for the general processing
+            land_buffer=1,
+            ocean_buffer=1,
+        )
+
+        # Warp water mask to match GSLC CRS if GSLC mask exists
+        if gslc_mask_file is not None:
+            water_binary_mask = cfg.work_directory / "water_binary_mask.tif"
+            logger.info("Warping water mask to match GSLC native CRS")
+            stitching.warp_to_match(
+                input_file=water_binary_mask_latlon,
+                match_file=gslc_mask_file,
+                output_file=water_binary_mask,
+            )
+        else:
+            water_binary_mask = water_binary_mask_latlon
+    else:
+        water_binary_mask = None
+
+    # Combine masks for unwrapping (all in GSLC native CRS)
+    masks_to_combine = [
+        f for f in (gslc_mask_file, qfsp_mask_file, water_binary_mask) if f is not None
+    ]
+    if len(masks_to_combine) > 1:
+        combined_mask_file = cfg.work_directory / "water_gslc_combined_mask.tif"
+        logger.info(
+            "Combining GSLC, QFSP and water masks for unwrapping: %s",
+            [f.name for f in masks_to_combine],
+        )
+        _intersect_masks(
+            mask_filenames=masks_to_combine,
+            output_filename=combined_mask_file,
+        )
+        cfg.mask_file = combined_mask_file
+    elif masks_to_combine:
+        cfg.mask_file = masks_to_combine[0]
+        logger.info("Using %s for unwrapping", masks_to_combine[0].name)
+
+
+def _get_main_diff_options(
+    cfg: DisplacementWorkflow, pge_runconfig: RunConfig
+) -> IonosphereOptions | None:
+    """Return the options when this run uses main_diff, otherwise None.
+
+    Runs with GUNW inputs read the phase screen from those products, and
+    ``method: main_side`` keeps the split-spectrum workflow.
+
+    Raises
+    ------
+    ValueError
+        If main_diff was requested for a run it does not support.
+
+    """
+    if pge_runconfig.dynamic_ancillary_file_group.gunw_files:
+        return None
+    options = pge_runconfig.get_ionosphere_options()
+    if options.method != "main_diff":
+        return None
+    if pge_runconfig.input_file_group.frequency != "frequencyA":
+        raise ValueError("main_diff requires a nominal frequencyA workflow")
+    if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD" or any(
+        "compressed" in f.name.lower() for f in cfg.cslc_file_list
+    ):
+        raise ValueError(
+            "main_diff supports uncompressed historical GSLC stacks only;"
+            " forward/compressed A/B state is not yet supported"
+        )
+    if (
+        pge_runconfig.dynamic_ancillary_file_group.ionosphere_algorithm_parameters_file
+        is None
+    ):
+        raise ValueError("main_diff requires an explicit frequencyB algorithm file")
+    return options
+
+
+def _run_main_diff_workflow(
+    cfg: DisplacementWorkflow,
+    pge_runconfig: RunConfig,
+    full_outputs: OutputPaths,
+    product_paths: list[Path],
+    options: IonosphereOptions,
+    debug: bool,
+) -> list[Path]:
+    """Run B through stitched IFGs, then estimate A/(A-B) corrections."""
+    from disp_nisar.ionosphere.gslc import get_center_frequencies
+    from disp_nisar.ionosphere.main_diff import BandInputs, run_main_diff_estimation
+
+    if not product_paths:
+        return []
+    cfg_b = pge_runconfig.to_workflow(
+        frequency="frequencyB", scratch_suffix="_freqB_main_diff"
+    )
+    cfg_b.output_options.bounds = cfg.output_options.bounds
+    cfg_b.output_options.bounds_epsg = cfg.output_options.bounds_epsg
+    cfg_b.output_options.epsg = cfg.output_options.epsg
+    method = getattr(
+        cfg_b.unwrap_options.unwrap_method, "value", cfg_b.unwrap_options.unwrap_method
+    )
+    if method not in ("snaphu", "whirlwind"):
+        raise ValueError(
+            "main_diff requires snaphu or whirlwind in the frequencyB "
+            f"algorithm file; received {method!r}"
+        )
+    # Reuse the prepared binary mask, not the raw water-distance ancillary.
+    cfg_b.mask_file = cfg.mask_file
+    cfg_b.unwrap_options.run_unwrap = False
+    cfg_b.timeseries_options.run_inversion = False
+    cfg_b.timeseries_options.run_velocity = False
+    out_b = run_displacement(cfg=cfg_b, debug=debug, raise_on_empty=False)
+    gslc_by_date = {}
+    frequencies = None
+    for path in cfg.cslc_file_list:
+        date = get_dates(path)[0].replace(hour=0, minute=0, second=0, microsecond=0)
+        if date in gslc_by_date:
+            raise ValueError(f"Duplicate GSLC acquisition: {date}")
+        gslc_by_date[date] = path
+        current = get_center_frequencies(path)
+        if frequencies is not None and not np.allclose(
+            current, frequencies, rtol=0, atol=1
+        ):
+            raise ValueError("Center frequencies change within the GSLC stack")
+        frequencies = current
+    if frequencies is None:
+        raise ValueError("No GSLC inputs for main_diff")
+    ref = read_reference_point(product_paths[0].parent)
+    result = run_main_diff_estimation(
+        band_a=BandInputs(
+            full_outputs.stitched_ifg_paths,
+            full_outputs.stitched_cor_paths,
+            full_outputs.stitched_similarity_file,
+        ),
+        band_b=BandInputs(
+            out_b.stitched_ifg_paths,
+            out_b.stitched_cor_paths,
+            out_b.stitched_similarity_file,
+        ),
+        gslc_by_date=gslc_by_date,
+        output_timeseries_paths=product_paths,
+        reference_a=(ref.row, ref.col),
+        f_A=frequencies[0],
+        f_B=frequencies[1],
+        out_dir=cfg.work_directory / "ionosphere_main_diff",
+        unwrap_options=cfg_b.unwrap_options,
+        options=options,
+    )
+    # _prune_block_dirs(cfg_b.work_directory)
+    return result
+
+
+def _prune_block_dirs(work_directory: Path, keep_files: Iterable[Path] = ()) -> int:
+    """Remove per-azimuth-block intermediate files after stitching.
+
+    When ``azimuth_blocks > 1``, dolphin splits the frame into synthetic-burst
+    ``block_NN`` directories (see dolphin's ``split_frame_into_blocks``) and
+    stitches their wrapped-phase outputs into full-frame rasters. Once stitched
+    (and unwrapped/inverted), the per-block contents are dead weight -- except
+    the compressed SLCs, which are full-extent and feed forward/historical mode
+    and ``create_products``'s ``compressed_slcs`` output.
+
+    Everything under ``block_*`` is deleted except the paths in ``keep_files``
+    (pass the run's ``comp_slc_dict`` values to preserve compressed SLCs; pass
+    nothing to clear the block trees entirely, e.g. for freqB). Emptied
+    directories are pruned. Returns the number of bytes reclaimed.
+    """
+    import os
+
+    keep: set[Path] = set()
+    for f in keep_files:
+        try:
+            keep.add(Path(f).resolve())
+        except OSError:
+            continue
+
+    reclaimed = 0
+    for block_dir in sorted(work_directory.glob("block_*")):
+        if not block_dir.is_dir():
+            continue
+        # Walk bottom-up so child dirs are emptied before we prune their parent.
+        for root, _dirs, files in os.walk(block_dir, topdown=False):
+            root_path = Path(root)
+            for name in files:
+                path = root_path / name
+                try:
+                    if path.resolve() in keep:
+                        continue
+                    size = path.stat().st_size
+                    path.unlink()
+                    reclaimed += size
+                except OSError as e:
+                    logger.warning(f"Could not remove {path}: {e}")
+            try:
+                if not any(root_path.iterdir()):
+                    root_path.rmdir()
+            except OSError:
+                pass
+    if reclaimed:
+        logger.info(
+            f"Pruned {reclaimed / 1e6:.1f} MB of per-block intermediates in "
+            f"{work_directory} (kept {len(keep)} compressed SLCs)"
+        )
+    return reclaimed
 
 
 def create_products(
@@ -212,13 +674,10 @@ def create_products(
     ref_point = read_reference_point(out_paths.timeseries_paths[0].parent)
 
     # Find the geometry files, if created
-    los_east_file: Path | None
-    los_north_file: Path | None
-    try:
-        los_east_file = next(cfg.work_directory.rglob("los_east.tif"))
-        assert los_east_file is not None
-        los_north_file = los_east_file.parent / "los_north.tif"
-    except StopIteration:
+    if len(cfg.correction_options.geometry_files) > 0:
+        los_east_file = cfg.correction_options.geometry_files[1]
+        los_north_file = cfg.correction_options.geometry_files[2]
+    else:
         los_east_file = los_north_file = None
 
     # Finalize the output as an HDF5 product
@@ -235,37 +694,40 @@ def create_products(
         _assert_dates_match(
             disp_date_keys, out_paths.ionospheric_corrections, "ionosphere"
         )
+    matching_water_binary_mask = None
 
     combined_mask_file = cfg.work_directory / "combined_water_nodata_mask.tif"
-    if pge_runconfig.dynamic_ancillary_file_group.mask_file:
-        matching_water_binary_mask = (
-            cfg.work_directory / "water_binary_mask_nobuffer.tif"
-        )
-        tmp_outfile = matching_water_binary_mask.with_suffix(".temp.tif")
-        create_mask_from_distance(
-            water_distance_file=pge_runconfig.dynamic_ancillary_file_group.mask_file,
-            # Make the file in lat/lon
-            output_file=tmp_outfile,
-            # Give no buffer around the water
-            land_buffer=0,
-            ocean_buffer=0,
-        )
-        # Then need to warp to match the output UTM files
+
+    water_gslc_mask_file = cfg.work_directory / "water_gslc_combined_mask.tif"
+    water_gslc_mask_warped = cfg.work_directory / "water_gslc_combined_mask_warped.tif"
+
+    try:
         # Warp to match the output UTM files
         stitching.warp_to_match(
-            input_file=tmp_outfile,
+            input_file=water_gslc_mask_file,
             match_file=out_paths.timeseries_paths[0],
-            output_file=matching_water_binary_mask,
+            output_file=water_gslc_mask_warped,
         )
+    except Exception as e:
+        logger.warning(f"Failed to create GSLC mask: {e}; continuing without it")
+        water_gslc_mask_warped = None
+
+    # Combine masks: water + GSLC + nodata. A validity mask is required even
+    # without an ancillary water mask, since conncomp regrowth reads it.
+    if (
+        pge_runconfig.dynamic_ancillary_file_group.mask_file
+        and water_gslc_mask_warped is not None
+    ):
+        matching_water_binary_mask = water_gslc_mask_warped
         create_combined_mask(
             mask_filename=matching_water_binary_mask,
             image_filename=out_paths.timeseries_paths[0],
             output_filename=combined_mask_file,
         )
     else:
-        matching_water_binary_mask = None
         _create_nodata_mask(
-            filename=out_paths.timeseries_paths[0], output_filename=combined_mask_file
+            filename=out_paths.timeseries_paths[0],
+            output_filename=combined_mask_file,
         )
 
     ## TODO: remove stitched from naming in run_displacement
@@ -294,6 +756,7 @@ def create_products(
         if method in ("snaphu", "phass", "whirlwind"):
             row_looks, col_looks = cfg.phase_linking.half_window.to_looks()
             nlooks = row_looks * col_looks
+
             out_paths.conncomp_paths = _update_snaphu_conncomps(
                 timeseries_paths=timeseries_rad_paths,
                 stitched_cor_paths=out_paths.stitched_cor_paths,
@@ -313,11 +776,9 @@ def create_products(
             )
 
     # Get the incidence angles for /identification metadata
-    # TODO: There is no geometry files, all are included in the data as
-    # radar grid datacube
     if len(cfg.correction_options.geometry_files) > 0:
         near_far_incidence_angles = _get_near_far_incidence_angles(
-            cfg.correction_options.geometry_files
+            cfg.correction_options.geometry_files[0]
         )
     else:
         logger.warning("Using approximate incidence angles")
@@ -355,6 +816,8 @@ def create_products(
             comp_slc_dict=out_paths.comp_slc_dict,
             output_dir=output_dir,
             cslc_file_list=cfg.cslc_file_list,
+            subdataset=cfg.input_options.subdataset,
+            use_qfsp_mask=algorithm_parameters.use_qfsp_mask,
         )
 
 
@@ -409,6 +872,58 @@ def _filter_before_last_processed(
     return OutputPaths(**out_dict)
 
 
+def _build_frame_template(
+    gslc_path: Path,
+    frequency: str,
+    output_path: Path,
+) -> Path:
+    """Write a sparse GeoTIFF matching the NISAR GSLC frame for use as a template.
+
+    ``prepare_geometry_layers`` needs a raster that defines the target CRS,
+    bounds, and full-frame shape. NISAR GSLCs don't ship one, so we build it
+    from the HDF5 grid metadata. ``SPARSE_OK=YES`` means GDAL records only
+    the metadata — no pixel storage is allocated.
+    """
+    from osgeo import gdal, osr
+
+    from ._streaming import open_h5_file
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        return output_path
+
+    with open_h5_file(gslc_path, "r") as f:
+        grid = f[f"science/LSAR/GSLC/grids/{frequency}"]
+        x = grid["xCoordinates"][:]
+        y = grid["yCoordinates"][:]
+        dx = float(grid["xCoordinateSpacing"][()])
+        dy = float(grid["yCoordinateSpacing"][()])
+        epsg = int(grid["projection"].attrs["epsg_code"])
+
+    nx, ny = len(x), len(y)
+    left = float(x.min()) - abs(dx) / 2
+    top = float(y.max()) + abs(dy) / 2
+    gt = (left, abs(dx), 0.0, top, 0.0, -abs(dy))
+
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(
+        str(output_path),
+        nx,
+        ny,
+        1,
+        gdal.GDT_Byte,
+        options=["COMPRESS=LZW", "SPARSE_OK=YES", "TILED=YES", "BIGTIFF=YES"],
+    )
+    ds.SetGeoTransform(gt)
+    sr = osr.SpatialReference()
+    sr.ImportFromEPSG(epsg)
+    ds.SetProjection(sr.ExportToWkt())
+    ds.FlushCache()
+    ds = None
+    return output_path
+
+
 def _assert_no_duplicate_dates(input_file_list: Sequence[Path]) -> None:
     """Assert that for each frame ID, there is only one real SLC passed per date."""
     is_compressed = ["compressed" in str(f).lower() for f in input_file_list]
@@ -420,24 +935,188 @@ def _assert_no_duplicate_dates(input_file_list: Sequence[Path]) -> None:
     # Use a set to check for duplicate dates
     if len(sensing_date_list) > len(set(sensing_date_list)):
         msg = "Duplicate dates passed:\n"
-        file_string = "\n".join(sensing_date_list)
+        file_string = "\n".join(str(d) for d in sensing_date_list)
         msg += file_string
         raise ValueError(msg)
 
 
-def _get_near_far_incidence_angles(geometry_files: list[Path]) -> tuple[float, float]:
-    import h5py
+def _assert_compressed_slcs_consecutive(input_file_list: Sequence[Path]) -> None:
+    """Assert that compressed SLCs form a gapless chain when sorted by their end date.
+
+    Each compressed SLC covers [start_date, end_date].  For a valid stack the
+    end_date of compressed SLC N must equal the start_date of compressed SLC N+1.
+    A gap means a ministack was skipped and the phase history is broken.
+    """
+    from dolphin.stack import CompressedSlcInfo
+
+    compressed = [f for f in input_file_list if "compressed" in str(f).lower()]
+    if len(compressed) < 2:
+        return
+
+    infos = sorted(
+        [CompressedSlcInfo.from_filename(f) for f in compressed],
+        key=lambda x: x.end_date,
+    )
+
+    for prev, curr in zip(infos, infos[1:]):
+        if prev.end_date != curr.start_date:
+            raise ValueError(
+                f"Gap in compressed SLC chain: {prev.end_date} → {curr.start_date}. "
+                f"Ministack between {prev.end_date} and {curr.start_date} is missing. "
+                f"Files:\n  {prev.output_folder}\n  {curr.output_folder}"
+            )
+
+
+def _assert_no_large_temporal_gaps(
+    input_file_list: Sequence[Path],
+    max_gap_days: float = 2 * 365.25,
+) -> None:
+    """Assert no gap larger than ~2 years between consecutive real GSLC dates.
+
+    A multi-year gap in the input stack destroys interferometric coherence and
+    almost always indicates a malformed input list, so we fail fast. Compressed
+    SLCs are excluded here; only the real-GSLC acquisition dates are checked.
+
+    Raises
+    ------
+    InputValidationError
+        If any consecutive pair of real GSLC dates is more than ``max_gap_days``
+        apart (error_code=1000).
+
+    """
+    non_compressed = [f for f in input_file_list if "compressed" not in str(f).lower()]
+    real_dates = sorted({get_dates(f)[0] for f in non_compressed})
+
+    messages = []
+    for earlier, later in zip(real_dates, real_dates[1:]):
+        gap_days = (later - earlier).total_seconds() / 86400
+        if gap_days > max_gap_days:
+            messages.append(
+                f"{gap_days:.0f}-day ({gap_days / 365.25:.2f}-year) gap between"
+                f" {earlier:%Y-%m-%d} and {later:%Y-%m-%d}"
+            )
+    if messages:
+        # Render the limit in whichever unit reads sensibly
+        limit = (
+            f"{max_gap_days / 365.25:.0f}-year"
+            if max_gap_days >= 365.25
+            else f"{max_gap_days:.0f}-day"
+        )
+        raise InputValidationError(
+            f"Temporal gap(s) exceeding the {limit} limit for input GSLCs:\n"
+            + "\n".join(messages),
+            error_code=1000,
+        )
+
+
+def _assert_no_compressed_slc_conflicts(
+    input_file_list: Sequence[Path],
+    product_type: str = "DISP_NISAR_HISTORICAL",
+) -> None:
+    """Assert compressed SLCs don't conflict with the real GSLC dates.
+
+    Applies in every processing mode, whenever compressed SLCs (CCSLCs) are
+    present. A CCSLC's reference date must not collide with a real GSLC's
+    acquisition date, and must not reach past the real GSLCs it is paired with.
+    Both would otherwise crash deep in the workflow with a pydantic
+    ValidationError from dolphin's ministack construction.
+    No-ops if there are no compressed SLCs in `input_file_list`.
+
+    A compressed SLC is named ``compressed_<ref>_<start>_<end>``, so
+    ``get_dates`` returns ``(reference_date, start_date, end_date)``.
+
+    Parameters
+    ----------
+    input_file_list : Sequence[Path]
+        The input GSLC file list (``cfg.cslc_file_list``).
+    product_type : str
+        ``pge_runconfig.primary_executable.product_type``. Forward mode only
+        outputs a product for the latest date, so the CCSLC need only predate
+        that date. Any other value gets the stricter (historical) behavior: the
+        CCSLC must predate the *earliest* real date.
+
+    Raises
+    ------
+    InputValidationError
+        If a real GSLC shares a date with the most recent compressed SLC
+        reference date (1001), or a compressed SLC's reference date is later than
+        allowed for `product_type` (1002).
+
+    """
+    is_compressed = ["compressed" in str(f).lower() for f in input_file_list]
+    compressed = [f for f, c in zip(input_file_list, is_compressed) if c]
+    if not compressed:
+        return
+    non_compressed = [f for f, c in zip(input_file_list, is_compressed) if not c]
+
+    # A path that merely contains "compressed" (e.g. a real GSLC staged under a
+    # directory of that name) yields fewer than 3 dates; it isn't a CCSLC to
+    # validate, and must not crash this check with an uncoded IndexError.
+    ranges = [
+        dates[:3] for dates in (get_dates(f) for f in compressed) if len(dates) >= 3
+    ]
+    real_dates = {get_dates(f)[0] for f in non_compressed}
+    if not ranges or not real_dates:
+        return
+    ref_date, _start_date, _end_date = max(ranges, key=lambda r: r[2])
+
+    if ref_date in real_dates:
+        raise InputValidationError(
+            f"Input GSLC list has a real GSLC on {ref_date:%Y-%m-%d}, the same date"
+            " as the most recent CCSLC reference date. The CCSLC already represents"
+            " that epoch, so no real GSLC for the same date should also be"
+            " included.",
+            error_code=1001,
+        )
+
+    is_forward = product_type == "DISP_NISAR_FORWARD"
+    boundary_date = max(real_dates) if is_forward else min(real_dates)
+    if ref_date > boundary_date:
+        if is_forward:
+            summary = (
+                "CCSLC reference date is later than the latest real GSLC (the"
+                " latest acquisition must always be real)"
+            )
+        else:
+            summary = (
+                "CCSLC reference date is later than the earliest real GSLC"
+                " (historical mode outputs a product for every real date, so"
+                " CCSLCs must cover only prior history)"
+            )
+        raise InputValidationError(
+            f"{summary}: CCSLC reference date {ref_date:%Y-%m-%d}, "
+            f"real GSLC date {boundary_date:%Y-%m-%d}",
+            error_code=1002,
+        )
+
+
+def _assert_forward_mode_compressed(input_file_list: Sequence[Path]) -> None:
+    """Assert forward-mode inputs include at least one compressed SLC.
+
+    Forward mode is incremental, so it must be passed a compressed SLC (CCSLC)
+    summarizing the prior ministack. Historical mode has no such requirement.
+
+    Raises
+    ------
+    InputValidationError
+        If no compressed SLC is present (error_code=2000).
+
+    """
+    if not any("compressed" in str(f).lower() for f in input_file_list):
+        raise InputValidationError(
+            "Forward mode requires at least one compressed GSLC (CCSLC) in the"
+            " input GSLC list, but none was found.",
+            error_code=2000,
+        )
+
+
+def _get_near_far_incidence_angles(geometry_file: Path) -> tuple[float, float]:
     import numpy as np
 
-    ##TODO: min and max of incidence angle in the data in radar grid
+    incidence_angle = io.load_gdal(geometry_file, masked=True)
 
-    with h5py.File(geometry_files[0]) as ds:
-        incidence_angles = ds["/science/LSAR/GUNW/metadata/radarGrid/incidenceAngle"][
-            ()
-        ]
-
-    near_incidence = np.nanmin(incidence_angles).round(1)
-    far_incidence = np.nanmax(incidence_angles).round(1)
+    near_incidence = np.nanmin(incidence_angle).round(1)
+    far_incidence = np.nanmax(incidence_angle).round(1)
 
     return near_incidence, far_incidence
 
@@ -514,14 +1193,15 @@ def process_product(
     setup_logging(logger_name="disp_nisar", debug=True, filename=pge_runconfig.log_file)
 
     corrections = {}
-
     if files.ionosphere is not None:
         warped_iono = stitching.warp_to_match(
-            files.ionosphere, files.unwrapped, resample_alg="bilinear"
+            files.ionosphere,
+            files.unwrapped,
+            resample_alg="bilinear",
         )
-        iono_radians = io.load_gdal(warped_iono)
-        iono_radians *= wavelength / (4.0 * np.pi)
-        corrections["ionosphere"] = iono_radians
+        corrections["ionosphere"] = _ionosphere_to_meters(
+            files.ionosphere, io.load_gdal(warped_iono), wavelength
+        )
     else:
         logger.warning(
             "Missing ionospheric correction for %s. Creating empty layer.",
@@ -532,9 +1212,9 @@ def process_product(
     ref_date, secondary_date = get_dates(output_name)[:2]
     # The reference one could be compressed, or real
     # Also possible to have multiple compressed files with same reference date
-    ref_slc_files = date_to_cslc_files[(ref_date,)]
+    ref_slc_files = date_to_cslc_files[ref_date,]
     logger.info(f"Found {len(ref_slc_files)} for reference date {ref_date}")
-    secondary_slc_files = date_to_cslc_files[(secondary_date,)]
+    secondary_slc_files = date_to_cslc_files[secondary_date,]
     logger.info(f"Found {len(secondary_slc_files)} for secondary date {secondary_date}")
 
     product.create_output_product(
@@ -668,10 +1348,37 @@ def create_displacement_products(
         )
 
 
-def _create_nodata_mask(filename: PathOrStr, output_filename: PathOrStr) -> None:
-    # Mark nodata as 0/False, valid as 1/True
-    mask = io.load_gdal(filename, masked=True).filled(0) != 0
-    # A valid output has to be valid in the mask, AND not be a `nodata`
+def _ionosphere_to_meters(
+    iono_file: PathOrStr, iono: np.ndarray, wavelength: float
+) -> np.ndarray:
+    """Return a correction in meters, converting only if it declares otherwise.
+
+    Raises
+    ------
+    ValueError
+        If a main_diff correction does not declare meters.
+
+    """
+    units = (io.get_raster_units(iono_file) or "").strip().lower()
+    is_meters = units in ("m", "meter", "meters", "metre", "metres")
+    method = io.get_raster_metadata(iono_file).get("ionosphere_method")
+    if method == "main_diff" and not is_meters:
+        raise ValueError(f"main_diff correction must declare meters; got {units!r}")
+    return iono if is_meters else iono * (wavelength / (4.0 * np.pi))
+
+
+def _create_nodata_mask(
+    filename: PathOrStr,
+    output_filename: PathOrStr,
+) -> None:
+    """Write 1 for valid finite pixels and 0 for invalid pixels."""
+    image = io.load_gdal(filename, masked=True)
+
+    valid = ~np.ma.getmaskarray(image) & np.isfinite(np.ma.getdata(image))
+
     io.write_arr(
-        like_filename=filename, arr=mask, nodata=255, output_name=output_filename
+        like_filename=filename,
+        arr=valid.astype(np.uint8),
+        nodata=255,
+        output_name=output_filename,
     )
