@@ -2,7 +2,7 @@
 ARG BASE=ubuntu:22.04@sha256:7a57c69fe1e9d5b97c5fe649849e79f2cfc3bf11d10bbd5218b4eb61716aebe6
 
 # bring in the micromamba image so we can copy files from it
-FROM mambaorg/micromamba:1.1.0@sha256:53697a4bae2d9a4407463b8f314d370e201c58f6b5e5ff7c1f24699ed7e37a41 AS micromamba
+FROM mambaorg/micromamba:2.10.0@sha256:e1476182cd40eb1f7c0cfae4adec9bfd78f3d7f05c61368306abfdc8939c1198 AS micromamba
 
 FROM $BASE
 
@@ -62,19 +62,28 @@ SHELL ["/usr/local/bin/_dockerfile_shell.sh"]
 # Install conda packages
 # https://github.com/mamba-org/micromamba-docker#quick-start
 COPY --chown=$MAMBA_USER:$MAMBA_USER docker/specfile.txt /tmp/specfile.txt
-RUN micromamba install --yes --channel conda-forge -n base -f /tmp/specfile.txt && \
+# The conda-forge CDN occasionally stalls mid-download (libmamba error 28,
+# "Operation too slow"), which would otherwise fail the whole build on a single
+# flaky transfer. Retry the install a few times before giving up.
+RUN for attempt in 1 2 3 4 5; do \
+    micromamba install --yes --channel conda-forge -n base -f /tmp/specfile.txt && break; \
+    if [ "$attempt" = "5" ]; then echo "micromamba install failed after $attempt attempts" && exit 1; fi; \
+    echo "micromamba install attempt $attempt stalled; retrying in 15s..." && sleep 15; \
+    done && \
     micromamba clean --all --yes
 
 # Activate, otherwise python will not be found
 # https://github.com/mamba-org/micromamba-docker#running-commands-in-dockerfile-within-the-conda-environment
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
-# Pin numpy<2 to prevent spurt from upgrading it (numba requires numpy<2.1)
-RUN echo "numpy<2" > /tmp/constraints.txt && \
-    PIP_CONSTRAINT=/tmp/constraints.txt pip install git+https://github.com/isce-framework/spurt@v0.1.1 && \
-    rm /tmp/constraints.txt
+# spurt's heavy deps (numpy, scipy, h5py, numba) come from conda and are
+# mutually consistent (numba>=0.61 supports numpy 2.x). The old `numpy<2` pin is
+# obsolete and, on Python 3.13, forces a source build of numpy 1.26 (no cp313
+# wheel) which fails because the image has no C compiler. numpy 2.x already
+# satisfies spurt's `numpy>=1.23`, so install without the constraint.
+RUN pip install git+https://github.com/isce-framework/spurt@v0.1.1
 # --no-deps because they are installed with conda
-RUN pip install rich && pip install --no-deps git+https://github.com/opera-adt/opera-utils@v0.25.5
-RUN pip install tyro && pip install --no-deps git+https://github.com/isce-framework/dolphin@v0.42.4
+RUN pip install rich rioxarray geopandas && pip install --no-deps git+https://github.com/opera-adt/opera-utils@v0.26.0
+RUN pip install tyro && pip install --no-deps git+https://github.com/isce-framework/dolphin@v1.0.0
 
 COPY --chown=$MAMBA_USER:$MAMBA_USER . .
 RUN python -m pip install --no-deps .
